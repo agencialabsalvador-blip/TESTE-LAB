@@ -138,18 +138,60 @@ function logStatusBreakdown(tickets) {
   console.log("  [debug] contagem por order_status:", JSON.stringify(counts));
 }
 
+// Cortesia = ingresso emitido sem venda. O sistema acompanha INGRESSOS VENDIDOS
+// (quantidade e receita), então cortesias ficam fora de qtd/valor e são
+// contadas à parte. Critério: valor zerado OU tipo/setor com "cortesia" no nome.
+const COURTESY_RX = /cortesia|courtesy/i;
+
+function parseValor(t) {
+  return parseFloat(String(t.value ?? "0").replace(",", ".")) || 0;
+}
+
+function isCortesia(t) {
+  // valor explicitamente zerado = emitido sem cobrança. Campo ausente/vazio NÃO
+  // conta como cortesia (mantém o comportamento antigo pra não sumir venda).
+  const temValor = t.value !== undefined && t.value !== null && String(t.value).trim() !== "";
+  if (temValor && parseValor(t) <= 0) return true;
+  if (COURTESY_RX.test(String(t.ticket_type_name || ""))) return true;
+  if (COURTESY_RX.test(String(t.sector_name || ""))) return true;
+  return false;
+}
+
+function diaDe(t) {
+  const rawData = t.order_datetime || t.validation_datetime || t.event_start_datetime || "";
+  return String(rawData).slice(0, 10);
+}
+
 function aggregate(tickets) {
   const validTickets = tickets.filter(isValidSale);
   const out = {
-    total: validTickets.length,
+    total: 0,                 // ingressos VENDIDOS (sem cortesias) — é o número do app
+    cortesias: 0,             // cortesias emitidas (informativo, fora de total/valor)
+    emitidos: 0,              // vendidos + cortesias (bate com "Ingressos emitidos" da BD)
     totalBruto: tickets.length, // inclui cancelados/pendentes, só para conferência
     valorTotal: 0,
     porSetor: {},
     porTipo: {},
+    cortesiasPorTipo: {},
     porDia: {},
   };
   for (const t of validTickets) {
-    const valor = parseFloat(String(t.value ?? "0").replace(",", ".")) || 0;
+    const valor = parseValor(t);
+    const dia = diaDe(t);
+    out.emitidos++;
+
+    if (isCortesia(t)) {
+      out.cortesias++;
+      const tipoC = t.ticket_type_name || "—";
+      out.cortesiasPorTipo[tipoC] = (out.cortesiasPorTipo[tipoC] || 0) + 1;
+      if (dia) {
+        out.porDia[dia] = out.porDia[dia] || { qtd: 0, valor: 0, cortesias: 0 };
+        out.porDia[dia].cortesias++;
+      }
+      continue; // não entra em qtd nem em valor
+    }
+
+    out.total++;
     out.valorTotal += valor;
 
     const setor = t.sector_name || "—";
@@ -162,15 +204,14 @@ function aggregate(tickets) {
     out.porTipo[tipo].qtd++;
     out.porTipo[tipo].valor += valor;
 
-    const rawData = t.order_datetime || t.validation_datetime || t.event_start_datetime || "";
-    const dia = String(rawData).slice(0, 10);
     if (dia) {
-      out.porDia[dia] = out.porDia[dia] || { qtd: 0, valor: 0 };
+      out.porDia[dia] = out.porDia[dia] || { qtd: 0, valor: 0, cortesias: 0 };
       out.porDia[dia].qtd++;
       out.porDia[dia].valor += valor;
     }
   }
   out.valorTotal = Math.round(out.valorTotal * 100) / 100;
+  for (const d of Object.values(out.porDia)) d.valor = Math.round(d.valor * 100) / 100;
   return out;
 }
 
@@ -213,7 +254,8 @@ async function main() {
     const agg = aggregate(tickets);
     agg.atualizadoEm = new Date().toISOString();
     config.resultados[idEvent] = agg;
-    console.log(`  -> ${agg.total} tickets válidos (${agg.totalBruto} no total bruto), R$ ${agg.valorTotal}`);
+    console.log(`  -> ${agg.total} vendidos + ${agg.cortesias} cortesias = ${agg.emitidos} emitidos (${agg.totalBruto} no total bruto), R$ ${agg.valorTotal}`);
+    console.log("  [debug] cortesias por tipo:", JSON.stringify(agg.cortesiasPorTipo));
   }
 
   await saveConfig(config);
