@@ -162,7 +162,17 @@ function diaDe(t) {
   return String(rawData).slice(0, 10);
 }
 
-function aggregate(tickets) {
+// Itens que NÃO são ingresso (produtos, combos, taxas...) listados por evento em
+// lab_state.id=3.data.eventos[].excluirTipos — compara (sem diferenciar maiúsculas)
+// com o nome do tipo OU do setor. Ficam fora de total/valor/porDia/porTipo e são
+// contados à parte em "produtos".
+function makeExcluir(lista) {
+  const L = (Array.isArray(lista) ? lista : []).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  return (t) => L.length > 0 && (L.includes(String(t.ticket_type_name || "").trim().toLowerCase()) || L.includes(String(t.sector_name || "").trim().toLowerCase()));
+}
+
+function aggregate(tickets, excluirTipos) {
+  const ehProduto = makeExcluir(excluirTipos);
   const validTickets = tickets.filter(isValidSale);
   const out = {
     total: 0,                 // ingressos VENDIDOS (sem cortesias) — é o número do app
@@ -171,13 +181,29 @@ function aggregate(tickets) {
     totalBruto: tickets.length, // inclui cancelados/pendentes, só para conferência
     valorTotal: 0,
     porSetor: {},
+    porDiaSetor: {},          // dia -> setor -> { qtd, valor } (para separar Pista/VIP/Camarote por dia)
     porTipo: {},
+    porTipoTodos: {},        // vendidos + cortesias + produtos, por tipo (diagnóstico no app)
+    produtos: 0,
+    produtosValor: 0,
+    produtosPorTipo: {},
     cortesiasPorTipo: {},
     porDia: {},
   };
   for (const t of validTickets) {
     const valor = parseValor(t);
     const dia = diaDe(t);
+    const tipoAll = t.ticket_type_name || "—";
+    out.porTipoTodos[tipoAll] = out.porTipoTodos[tipoAll] || { qtd: 0, valor: 0, setor: t.sector_name || "—" };
+    out.porTipoTodos[tipoAll].qtd++;
+    out.porTipoTodos[tipoAll].valor += valor;
+
+    if (ehProduto(t)) {
+      out.produtos++;
+      out.produtosValor += valor;
+      out.produtosPorTipo[tipoAll] = (out.produtosPorTipo[tipoAll] || 0) + 1;
+      continue; // não é ingresso: fora de emitidos, total, valor e porDia
+    }
     out.emitidos++;
 
     if (isCortesia(t)) {
@@ -209,9 +235,69 @@ function aggregate(tickets) {
       out.porDia[dia].qtd++;
       out.porDia[dia].valor += valor;
     }
+    if (dia) {
+      const pds = (out.porDiaSetor[dia] = out.porDiaSetor[dia] || {});
+      pds[setor] = pds[setor] || { qtd: 0, valor: 0 };
+      pds[setor].qtd++;
+      pds[setor].valor = Math.round((pds[setor].valor + valor) * 100) / 100;
+    }
   }
   out.valorTotal = Math.round(out.valorTotal * 100) / 100;
+  out.produtosValor = Math.round(out.produtosValor * 100) / 100;
+  for (const v of Object.values(out.porTipoTodos)) v.valor = Math.round(v.valor * 100) / 100;
   for (const d of Object.values(out.porDia)) d.valor = Math.round(d.valor * 100) / 100;
+  return out;
+}
+
+// ---- BILHETIFY (nova bilheteria) ----------------------------------------
+// Eventos vendidos pela Bilhetify entram na mesma lista lab_state.id=3.data.eventos:
+//   { "nome": "...", "id_event": "bilhetify-<slug>", "fonte": "bilhetify", "url": "https://dashboards.bilhetify.com.br/integrations/sales/<uuid>/?p=<token>" }
+// ATENÇÃO: a url tem o token de acesso — fica só no Supabase (lab_state), NUNCA neste repositório (público).
+async function fetchBilhetify(url) {
+  const res = await fetch(url, { headers: { Accept: "application/json" } });
+  const rawText = await res.text();
+  if (!res.ok) throw new Error(`Bilhetify HTTP ${res.status}: ${rawText.slice(0, 200)}`);
+  let json;
+  try { json = JSON.parse(rawText); } catch { throw new Error("Bilhetify: resposta não é JSON válido"); }
+  if (!json || !json.summary || !Array.isArray(json.sales_by_date)) throw new Error("Bilhetify: formato inesperado (faltam summary/sales_by_date)");
+  return json;
+}
+
+// Converte o JSON da Bilhetify para o mesmo formato que o app já lê (total, valorTotal, porDia, porSetor, porTipo...).
+function aggregateBilhetify(j) {
+  const num = (x) => Number(x) || 0;
+  const r2 = (x) => Math.round(num(x) * 100) / 100;
+  const out = {
+    fonte: "bilhetify",
+    total: num(j.summary.total_attendees != null ? j.summary.total_attendees : j.summary.total_quantity),
+    cortesias: 0, emitidos: 0, totalBruto: 0,
+    valorTotal: r2(j.summary.total_revenue),
+    porSetor: {}, porTipo: {}, porTipoTodos: {}, porLote: {}, cortesiasPorTipo: {},
+    produtos: 0, produtosValor: 0, produtosPorTipo: {}, porDiaSetor: {}, porDia: {},
+  };
+  out.emitidos = out.total; out.totalBruto = out.total;
+  const setorNome = {};
+  for (const s of j.event_sectors || []) {
+    setorNome[s.event_sector_id] = s.name;
+    out.porSetor[s.name] = { qtd: num(s.total_attendees != null ? s.total_attendees : s.total_quantity), valor: r2(s.total_revenue) };
+  }
+  for (const t of j.tickets || []) {
+    const setor = setorNome[t.event_sector_id] || "—";
+    const lote = t.lote_number != null ? ` · lote ${t.lote_number}` : "";
+    const nome = `${t.name}${lote}`;
+    const q = num(t.total_attendees != null ? t.total_attendees : t.total_quantity);
+    out.porTipo[nome] = { qtd: q, valor: r2(t.total_revenue) };
+    out.porTipoTodos[nome] = { qtd: q, valor: r2(t.total_revenue), setor };
+    const lk = `${setor} · lote ${t.lote_number != null ? t.lote_number : "?"}`;
+    const L = (out.porLote[lk] = out.porLote[lk] || { qtd: 0, valor: 0, preco: num(t.price) });
+    L.qtd += q; L.valor = r2(L.valor + num(t.total_revenue));
+  }
+  for (const d of j.sales_by_date || []) {
+    const dia = String(d.sale_date || "").slice(0, 10);
+    if (!dia) continue;
+    out.porDia[dia] = { qtd: num(d.total_attendees), valor: r2(d.total_revenue), cortesias: 0 };
+  }
+  if (j.event) out.evento = { nome: j.event.name, inicio: j.event.event_start, fim: j.event.event_end };
   return out;
 }
 
@@ -248,14 +334,30 @@ async function main() {
   config.resultados = config.resultados || {};
   for (const evento of config.eventos) {
     const idEvent = evento.id_event;
+    if (evento.fonte === "bilhetify") {
+      // Evento da Bilhetify: não usa a API da Bilheteria Digital
+      console.log(`Buscando vendas na Bilhetify: ${idEvent} (${evento.nome || "sem nome"})...`);
+      try {
+        const agg = aggregateBilhetify(await fetchBilhetify(evento.url));
+        agg.atualizadoEm = new Date().toISOString();
+        config.resultados[idEvent] = agg;
+        console.log(`  -> ${agg.total} ingressos, R$ ${agg.valorTotal}, ${Object.keys(agg.porDia).length} dias, setores: ${Object.keys(agg.porSetor).join(", ")}`);
+      } catch (e) {
+        console.warn(`  Bilhetify ${idEvent}: ${e.message} — mantém os dados anteriores.`);
+      }
+      continue;
+    }
     console.log(`Buscando tickets do evento ${idEvent} (${evento.nome || "sem nome"})...`);
     const tickets = await fetchAllTickets(idEvent, newToken);
     logStatusBreakdown(tickets);
-    const agg = aggregate(tickets);
+    const agg = aggregate(tickets, evento.excluirTipos);
     agg.atualizadoEm = new Date().toISOString();
     config.resultados[idEvent] = agg;
     console.log(`  -> ${agg.total} vendidos + ${agg.cortesias} cortesias = ${agg.emitidos} emitidos (${agg.totalBruto} no total bruto), R$ ${agg.valorTotal}`);
     console.log("  [debug] cortesias por tipo:", JSON.stringify(agg.cortesiasPorTipo));
+    console.log("  [debug] todos os tipos (qtd/valor):", JSON.stringify(agg.porTipoTodos));
+    if (agg.produtos) console.log(`  [debug] ${agg.produtos} itens excluídos como produto:`, JSON.stringify(agg.produtosPorTipo));
+    if (tickets[0]) console.log("  [debug] campos de um ticket:", Object.keys(tickets[0]).join(", "));
   }
 
   await saveConfig(config);
