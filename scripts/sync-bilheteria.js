@@ -84,33 +84,58 @@ async function refreshToken(oldToken) {
   }
 }
 
-async function fetchAllTickets(idEvent, token) {
+// Busca TODAS as páginas de tickets de um evento.
+// Segurança (auditoria 06/12): se qualquer página falhar ou se a quantidade lida
+// não bater com o total que a própria API informa (total_records), LANÇA ERRO —
+// quem chama mantém os dados anteriores em vez de gravar um número menor (ou zero).
+// Tickets repetidos entre páginas (venda nova durante a leitura empurra a lista)
+// são contados uma vez só (pelo ticket_id), desde que a conta feche com total_records.
+// Se não bater, tenta mais uma vez.
+async function fetchAllTicketsOnce(idEvent, token) {
   let page = 1;
   let totalPages = 1;
-  const tickets = [];
+  let totalRecords = null;
+  const porId = new Map();
+  const semId = [];
+  const brutos = [];
   do {
     const url = `${BD_BASE}/tickets?id_event=${idEvent}&page=${page}&limit=100`;
     const res = await fetch(url, { headers: { Authorization: token } });
     const rawText = await res.text();
     console.log(`  [debug] página ${page}: HTTP ${res.status}, resposta: ${rawText.slice(0, 500)}`);
-    if (!res.ok) {
-      console.warn(`Evento ${idEvent}: erro HTTP ${res.status} na página ${page}`);
-      break;
-    }
+    if (!res.ok) throw new Error(`erro HTTP ${res.status} na página ${page}`);
     let json;
     try {
       json = JSON.parse(rawText);
     } catch {
-      console.warn(`Evento ${idEvent}: resposta não é JSON válido`);
-      break;
+      throw new Error(`resposta não é JSON válido na página ${page}`);
     }
     const body = json?.body;
-    if (!body) break;
-    tickets.push(...(body.tickets || []));
-    totalPages = body.total_pages || 1;
+    if (!body || !Array.isArray(body.tickets)) throw new Error(`página ${page} sem lista de tickets`);
+    for (const t of body.tickets) {
+      brutos.push(t);
+      if (t && t.ticket_id != null) porId.set(String(t.ticket_id), t);
+      else semId.push(t);
+    }
+    totalPages = Number(body.total_pages) || 1;
+    const tr = Number(body.total_records);
+    if (Number.isFinite(tr)) totalRecords = tr;
     page++;
   } while (page <= totalPages);
-  return tickets;
+  if (totalRecords === null) throw new Error("a API não informou total_records — não dá para conferir a leitura");
+  const unicos = [...porId.values(), ...semId];
+  if (unicos.length === totalRecords) return unicos;   // caso normal (ou com repetição entre páginas, já removida)
+  if (brutos.length === totalRecords) return brutos;   // ticket_id não é único nesta API: usa a lista como veio
+  throw new Error(`leitura incompleta: ${unicos.length} tickets lidos, a API informa ${totalRecords}`);
+}
+
+async function fetchAllTickets(idEvent, token) {
+  try {
+    return await fetchAllTicketsOnce(idEvent, token);
+  } catch (e) {
+    console.warn(`  Evento ${idEvent}: ${e.message} — tentando de novo...`);
+    return await fetchAllTicketsOnce(idEvent, token); // se falhar de novo, o erro sobe
+  }
 }
 
 // Considera venda válida tudo que NÃO estiver claramente cancelado/estornado/devolvido/etc.
@@ -332,6 +357,7 @@ async function main() {
   }
 
   config.resultados = config.resultados || {};
+  const falhas = [];
   for (const evento of config.eventos) {
     const idEvent = evento.id_event;
     if (evento.fonte === "bilhetify") {
@@ -340,15 +366,30 @@ async function main() {
       try {
         const agg = aggregateBilhetify(await fetchBilhetify(evento.url));
         agg.atualizadoEm = new Date().toISOString();
+        delete agg.ultimoErro;
         config.resultados[idEvent] = agg;
         console.log(`  -> ${agg.total} ingressos, R$ ${agg.valorTotal}, ${Object.keys(agg.porDia).length} dias, setores: ${Object.keys(agg.porSetor).join(", ")}`);
       } catch (e) {
         console.warn(`  Bilhetify ${idEvent}: ${e.message} — mantém os dados anteriores.`);
+        // registra a falha no próprio resultado (o app/painel podem avisar) e faz o workflow ficar VERMELHO
+        falhas.push(`${idEvent}: ${e.message}`);
+        const ant = config.resultados[idEvent];
+        if (ant) ant.ultimoErro = { em: new Date().toISOString(), msg: String(e.message).slice(0, 200) };
       }
       continue;
     }
     console.log(`Buscando tickets do evento ${idEvent} (${evento.nome || "sem nome"})...`);
-    const tickets = await fetchAllTickets(idEvent, newToken);
+    let tickets;
+    try {
+      tickets = await fetchAllTickets(idEvent, newToken);
+    } catch (e) {
+      // NÃO grava: mantém o último resultado completo e marca a falha
+      console.warn(`  Evento ${idEvent}: ${e.message} — mantém os dados anteriores.`);
+      falhas.push(`${idEvent}: ${e.message}`);
+      const ant = config.resultados[idEvent];
+      if (ant) ant.ultimoErro = { em: new Date().toISOString(), msg: String(e.message).slice(0, 200) };
+      continue;
+    }
     logStatusBreakdown(tickets);
     const agg = aggregate(tickets, evento.excluirTipos);
     agg.atualizadoEm = new Date().toISOString();
@@ -362,6 +403,10 @@ async function main() {
 
   await saveConfig(config);
   console.log("Sincronização concluída.");
+  if (falhas.length) {
+    console.error("ATENÇÃO — eventos que NÃO atualizaram (dados antigos mantidos):\n  " + falhas.join("\n  "));
+    process.exit(1);
+  }
 }
 
 main().catch((e) => {
