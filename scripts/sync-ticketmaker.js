@@ -308,16 +308,30 @@ async function selecionaNaJanela(page, ev, nomeRe) {
   const idJan = await jan.getAttribute("id").catch(() => null);
   log(`  janela de eventos: ${idJan ? "#" + idJan + " | " : ""}${limpa(await jan.innerText().catch(() => ""), 1200)}`);
 
-  // (a) <select> nativo com os eventos
+  // (0) janela real do Ticket Maker: "Selecione o evento e a empresa para continuar" — primeiro a Empresa
+  //     (ex.: AGÊNCIA LAB), aí o campo Evento carrega os eventos dela; depois "Selecionar".
+  //     Os campos são <select> com visual select2: o valor é escolhido direto no <select> + evento "change".
+  await escolheEmpresa(page, jan, ev);
+
+  // (a) <select> com os eventos
   const sels = jan.locator("select");
   for (let i = 0, n = await sels.count().catch(() => 0); i < n; i++) {
     const opts = await sels.nth(i).locator("option").evaluateAll((os) => os.map((o) => ({ v: o.value, t: (o.textContent || "").replace(/\s+/g, " ").trim() })));
     const comNome = opts.filter((o) => nomeRe.test(o.t));
     if (!comNome.length) continue;
     const alvo = comNome.filter((o) => temData(o.t));
-    const escolhido = alvo.length ? alvo[0] : comNome.length === 1 ? comNome[0] : null;
-    if (!escolhido) throw new Error(`Há ${comNome.length} eventos "${ev.tmEvento}" e nenhum com a data "${ev.tmData}": ${comNome.map((o) => o.t).join(" | ")}`);
-    await sels.nth(i).selectOption(escolhido.v);
+    let escolhido = alvo.length ? alvo[0] : comNome.length === 1 ? comNome[0] : null;
+    if (!escolhido) {
+      // vários com o mesmo nome e sem data no texto: tenta o mais recente (maior código) ainda não tentado;
+      // a conferência das datas das vendas, depois de exportar, confirma se é a edição certa
+      ev._tentados = ev._tentados || new Set();
+      const ord = comNome.filter((o) => !ev._tentados.has(o.v)).sort((a, b) => (parseFloat(b.v) || 0) - (parseFloat(a.v) || 0));
+      if (!ord.length) throw new Error(`nenhum dos ${comNome.length} eventos "${ev.tmEvento}" é da edição ${ev.tmData}`);
+      escolhido = ord[0];
+      log(`  ${comNome.length} eventos com esse nome e sem data na lista — tentando o mais recente (código ${escolhido.v}); as datas das vendas confirmam`);
+    }
+    if (ev._tentados) ev._tentados.add(escolhido.v);
+    await defineSelect(sels.nth(i), escolhido.v);
     log(`  escolhido na lista: ${escolhido.t}`);
     return confirmaJanela(page);
   }
@@ -329,7 +343,7 @@ async function selecionaNaJanela(page, ev, nomeRe) {
     const campo = page.locator('.select2-search__field:visible, .choices__input--cloned:visible, .ng-input input:visible, input[role="combobox"]:visible').first();
     if (await campo.isVisible().catch(() => false)) await campo.fill(ev.tmEvento).catch(() => {});
     await page.waitForTimeout(1500);
-    const ops = page.getByRole("option", { name: nomeRe });
+    const ops = page.locator('.select2-results__option, [role="option"], [role="treeitem"]').filter({ hasText: nomeRe });
     const lista = [];
     for (let i = 0, n = await ops.count().catch(() => 0); i < n; i++) lista.push({ el: ops.nth(i), t: limpa(await ops.nth(i).innerText().catch(() => ""), 160) });
     if (lista.length) {
@@ -387,6 +401,76 @@ async function selecionaNaJanela(page, ev, nomeRe) {
     if (await b.isVisible().catch(() => false)) { await b.click().catch(() => {}); dbg("clicou no botão da linha do evento"); await page.waitForTimeout(1200); }
   }
   return confirmaJanela(page);
+}
+// escolhe a opção de um <select> como o usuário faria (funciona mesmo escondido atrás do select2)
+async function defineSelect(sel, valor) {
+  const ok = await sel.evaluate((el, v) => {
+    el.disabled = false; el.value = v;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return el.value === v;
+  }, valor);
+  if (!ok) throw new Error(`não consegui escolher a opção ${valor}`);
+}
+const opcoesDe = (sel) => sel.locator("option").evaluateAll((os) => os.map((o) => ({ v: o.value, t: (o.textContent || "").replace(/\s+/g, " ").trim() })));
+const ehPlaceholder = (o) => !o.v || /^selecione|^escolha|^--/i.test(o.t);
+// campo Empresa da janela: escolhe a empresa (tmEmpresa no evento, ou a única disponível) e espera os eventos carregarem
+async function escolheEmpresa(page, jan, ev) {
+  const sels = jan.locator("select");
+  const n = await sels.count().catch(() => 0);
+  let selEmp = null, opsEmp = null;
+  for (let i = 0; i < n; i++) {
+    const ops = await opcoesDe(sels.nth(i)).catch(() => []);
+    const campo = await sels.nth(i).evaluate((el) => {
+      const lb = el.id && document.querySelector(`label[for="${el.id}"]`);
+      return `${(lb && lb.innerText) || ""}|${el.name || ""}|${el.id || ""}`;
+    }).catch(() => "");
+    // o campo Evento também fala em "empresa" ("Selecione primeiro uma empresa"), por isso o critério é estrito
+    if (ops.some((o) => /selecione a empresa/i.test(o.t)) || /^\s*empresa/i.test(campo) || /\|[^|]*(empresa|company)[^|]*\|?/i.test(campo.slice(campo.indexOf("|")))) { selEmp = sels.nth(i); opsEmp = ops; break; }
+  }
+  if (!selEmp) return false;   // janela sem campo Empresa
+  const reais = opsEmp.filter((o) => !ehPlaceholder(o));
+  log(`  empresas disponíveis: ${JSON.stringify(reais.map((o) => o.t))}`);
+  let emp = null;
+  if (ev.tmEmpresa) emp = reais.find((o) => norm(o.t).includes(norm(ev.tmEmpresa)));
+  else if (reais.length === 1) emp = reais[0];
+  if (!emp) throw new Error(ev.tmEmpresa ? `empresa "${ev.tmEmpresa}" não está na lista` : `há ${reais.length} empresas — informe tmEmpresa no evento`);
+  const atual = await selEmp.evaluate((el) => el.value).catch(() => "");
+  if (atual !== emp.v) await defineSelect(selEmp, emp.v);
+  log(`  empresa escolhida: ${emp.t}`);
+  // espera o campo Evento receber os eventos da empresa (carrega do servidor)
+  const fim = Date.now() + 25000;
+  while (Date.now() < fim) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      if (await sels.nth(i).evaluate((el, e) => el === e, await selEmp.elementHandle()).catch(() => false)) continue;
+      total += (await opcoesDe(sels.nth(i)).catch(() => [])).filter((o) => !ehPlaceholder(o)).length;
+    }
+    if (total > 0) break;
+    await page.waitForTimeout(700);
+  }
+  const carregou = async () => {
+    for (let i = 0; i < n; i++) {
+      if (await sels.nth(i).evaluate((el, e) => el === e, await selEmp.elementHandle()).catch(() => false)) continue;
+      if ((await opcoesDe(sels.nth(i)).catch(() => [])).some((o) => !ehPlaceholder(o))) return true;
+    }
+    return false;
+  };
+  if (!(await carregou())) {
+    // plano B: escolhe a empresa clicando, como uma pessoa (caixa select2 ao lado do <select>)
+    log("  os eventos não carregaram — escolhendo a empresa pela caixa da tela");
+    const caixa = selEmp.locator('xpath=following-sibling::*[contains(@class,"select2")][1]').locator(".select2-selection, [role=combobox]").first();
+    await caixa.click({ timeout: 5000 }).catch(() => {});
+    await page.locator('.select2-results__option, [role="option"], [role="treeitem"]').filter({ hasText: emp.t }).first().click({ timeout: 8000 }).catch(() => {});
+    const f2 = Date.now() + 20000;
+    while (Date.now() < f2 && !(await carregou())) await page.waitForTimeout(700);
+  }
+  // mostra no log os eventos disponíveis (só nomes)
+  for (let i = 0; i < n; i++) {
+    const ops = (await opcoesDe(sels.nth(i)).catch(() => [])).filter((o) => !ehPlaceholder(o));
+    if (ops.length && !ops.some((o) => o.v === emp.v)) log(`  eventos da empresa: ${JSON.stringify(ops.map((o) => o.t)).slice(0, 900)}`);
+  }
+  return true;
 }
 async function confirmaJanela(page) {
   const jan = janelaEventos(page);
@@ -533,10 +617,11 @@ async function main() {
         log(`  -> ${agg.total} vendidos${agg.cortesias ? ` + ${agg.cortesias} cortesias` : ""}, ${Object.keys(agg.porDia).length} dias de venda, ${Object.keys(agg.porTipo).length} tipos de ingresso`);
       } catch (e) {
         tratarBloqueio = null;
-        log(`  FALHOU: ${e.message} — mantém os dados anteriores.`);
+        const msg1 = String(e.message).split("\n")[0];
+        log(`  FALHOU: ${msg1} — mantém os dados anteriores.`);
         await retrato(page, "na falha");
-        falhas.push(`${ev.id_event}: ${e.message}`);
-        if (ant) mapa[ev.id_event] = { ...ant, ultimoErro: { em: new Date().toISOString(), msg: String(e.message).slice(0, 200) } };
+        falhas.push(`${ev.id_event}: ${msg1}`);
+        if (ant) mapa[ev.id_event] = { ...ant, ultimoErro: { em: new Date().toISOString(), msg: msg1.slice(0, 200) } };
         await page.goto(TM_URL, { waitUntil: "domcontentloaded" }).catch(() => {});
       }
     }
