@@ -236,11 +236,20 @@ async function login(page, sessao) {
 }
 async function escolheEvento(page, ev) {
   const nomeRe = new RegExp(esc(ev.tmEvento).replace(/\s+/g, "\\s+"), "i");
-  const jaNele = await page.getByText(nomeRe).first().isVisible().catch(() => false);
-  await clicaTexto(page, /meus eventos/i, "Meus eventos", { opcional: jaNele, timeout: 15000 });
-  await page.waitForTimeout(1500);
+  // o painel pode já abrir a janela "selecionar evento" sozinho (logo após o login); se não, abre por "Meus eventos"
+  const dialogo = () => page.locator('[role="dialog"]:visible, .modal.show').first();
+  let aberto = await dialogo().isVisible().catch(() => false);
+  if (!aberto) {
+    const jaNele = await page.getByText(nomeRe).first().isVisible().catch(() => false);
+    await clicaTexto(page, /meus eventos/i, "Meus eventos", { opcional: jaNele, timeout: 15000 });
+    await page.waitForTimeout(1200);
+    aberto = await dialogo().isVisible().catch(() => false);
+  }
+  dbg(aberto ? "janela de seleção de evento aberta" : "sem janela de seleção (procura na página)");
+  await page.waitForTimeout(800);
+  const escopo = aberto ? dialogo() : page;
   // escolhe o item que tem o nome (e a data, se informada)
-  const cands = page.getByText(nomeRe);
+  const cands = escopo.getByText(nomeRe);
   const n = await cands.count();
   const opcoes = [];
   for (let i = 0; i < n; i++) {
@@ -265,6 +274,13 @@ async function escolheEvento(page, ev) {
   if (!alvo.length) { if (jaNele && !ev.tmData) return; throw new Error(`Evento "${ev.tmEvento}${ev.tmData ? " " + ev.tmData : ""}" não encontrado em Meus eventos`); }
   if (alvo.length > 1 && ev.tmData == null) log(`  atenção: ${alvo.length} eventos com esse nome — usando o primeiro. Informe tmData para escolher a edição.`);
   await alvo[0].el.click();
+  await page.waitForTimeout(1200);
+  // se a janela continuar aberta, confirma (alguns painéis pedem "Selecionar"/"Acessar")
+  if (aberto && (await dialogo().isVisible().catch(() => false))) {
+    const ok = dialogo().getByRole("button", { name: /selecionar|confirmar|acessar|entrar|abrir|ok/i }).first();
+    if (await ok.isVisible().catch(() => false)) { await ok.click(); dbg("confirmou a seleção do evento"); }
+  }
+  await dialogo().waitFor({ state: "hidden", timeout: 15000 }).catch(() => dbg("janela de evento ainda visível após escolher"));
   await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {});
   await page.waitForTimeout(1500);
   dbg(`evento aberto: ${new URL(page.url()).pathname}`);
