@@ -88,32 +88,70 @@ function unzip(buf) {
   return out;
 }
 const xmlDec = (s) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, d) => String.fromCharCode(+d)).replace(/&amp;/g, "&");
-function readXlsx(buf) {
+// aceita tags com prefixo de namespace (<x:row>, <x:c>… — planilhas geradas em .NET) e células/linhas sem "r"
+const T = (nome) => `(?:[A-Za-z_][\\w.-]*:)?${nome}`;
+const reTag = (nome, flags = "g") => new RegExp(`<${T(nome)}\\b([^>]*?)(?:\\/>|>([\\s\\S]*?)<\\/${T(nome)}>)`, flags);
+const textosT = (xml) => [...String(xml || "").matchAll(new RegExp(`<${T("t")}\\b[^>]*>([\\s\\S]*?)<\\/${T("t")}>`, "g"))].map((t) => xmlDec(t[1])).join("");
+function readXlsx(buf, todasAbas = false) {
   const z = unzip(buf);
   const ss = [];
-  if (z["xl/sharedStrings.xml"]) {
-    const x = z["xl/sharedStrings.xml"].toString("utf8");
-    for (const m of x.matchAll(/<si>([\s\S]*?)<\/si>/g)) ss.push(xmlDec([...m[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map((t) => t[1]).join("")));
+  const ssKey = Object.keys(z).find((k) => /^xl\/sharedStrings\.xml$/i.test(k));
+  if (ssKey) {
+    const x = z[ssKey].toString("utf8");
+    for (const m of x.matchAll(reTag("si"))) ss.push(textosT((m[2] || "").replace(new RegExp(`<${T("rPh")}\\b[\\s\\S]*?<\\/${T("rPh")}>`, "g"), "")));
   }
-  const sheetName = Object.keys(z).filter((k) => /^xl\/worksheets\/sheet\d*\.xml$/.test(k)).sort()[0];
+  // primeira aba do arquivo (ordem do workbook; senão a de menor número)
+  let sheetName = null;
+  try {
+    const wb = z["xl/workbook.xml"].toString("utf8"), rels = z["xl/_rels/workbook.xml.rels"].toString("utf8");
+    const rid = (wb.match(new RegExp(`<${T("sheet")}\\b[^>]*?r:id="([^"]+)"`)) || [])[1];
+    const tgt = rid && (rels.match(new RegExp(`Id="${rid}"[^>]*?Target="([^"]+)"`)) || rels.match(new RegExp(`Target="([^"]+)"[^>]*?Id="${rid}"`)) || [])[1];
+    if (tgt) { const k = tgt.replace(/^\/?(xl\/)?/, "xl/"); if (z[k]) sheetName = k; }
+  } catch (e) { /* segue pelo nome */ }
+  const todas = Object.keys(z).filter((k) => /^xl\/worksheets\/sheet\d*\.xml$/i.test(k)).sort((a, b) => (+(a.match(/(\d+)\.xml$/) || [0, 0])[1]) - (+(b.match(/(\d+)\.xml$/) || [0, 0])[1]));
+  if (!sheetName) sheetName = todas[0];
   if (!sheetName) throw new Error("Planilha exportada sem abas");
-  const x = z[sheetName].toString("utf8"), grid = [];
-  const col = (ref) => { let c = 0; for (const ch of ref.replace(/\d+/g, "")) c = c * 26 + (ch.charCodeAt(0) - 64); return c - 1; };
-  for (const rm of x.matchAll(/<row[^>]*?r="(\d+)"[^>]*>([\s\S]*?)<\/row>/g)) {
-    const r = +rm[1] - 1, row = (grid[r] = grid[r] || []);
-    for (const cm of rm[2].matchAll(/<c ([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
-      const attrs = cm[1], body = cm[2] || "", ref = (attrs.match(/r="([A-Z]+\d+)"/) || [])[1]; if (!ref) continue;
-      const t = (attrs.match(/t="(\w+)"/) || [])[1], v = (body.match(/<v>([\s\S]*?)<\/v>/) || [])[1], is = (body.match(/<is>([\s\S]*?)<\/is>/) || [])[1];
+  const ordem = [sheetName, ...todas.filter((k) => k !== sheetName)];
+  if (todasAbas) return ordem.map((k) => leAba(z[k].toString("utf8"), ss));
+  return leAba(z[sheetName].toString("utf8"), ss);
+}
+function leAba(x, ss) {
+  const grid = [];
+  const col = (ref) => { let c = 0; for (const ch of ref.replace(/\d+/g, "").toUpperCase()) c = c * 26 + (ch.charCodeAt(0) - 64); return c - 1; };
+  let rAuto = -1;
+  for (const rm of x.matchAll(reTag("row"))) {
+    const rAttr = (rm[1].match(/\br="(\d+)"/) || [])[1];
+    const r = rAttr ? +rAttr - 1 : rAuto + 1; rAuto = r;
+    const row = (grid[r] = grid[r] || []);
+    let cAuto = -1;
+    for (const cm of String(rm[2] || "").matchAll(reTag("c"))) {
+      const attrs = cm[1], body = cm[2] || "", ref = (attrs.match(/\br="([A-Za-z]+)\d*"/) || [])[1];
+      const ci = ref ? col(ref) : cAuto + 1; cAuto = ci;
+      const t = (attrs.match(/\bt="(\w+)"/) || [])[1];
+      const v = (body.match(new RegExp(`<${T("v")}\\b[^>]*>([\\s\\S]*?)<\\/${T("v")}>`)) || [])[1];
+      const is = (body.match(new RegExp(`<${T("is")}\\b[^>]*>([\\s\\S]*?)<\\/${T("is")}>`)) || [])[1];
       let val = "";
       if (t === "s") val = ss[+v] ?? "";
-      else if (t === "inlineStr") val = xmlDec([...(is || "").matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map((q) => q[1]).join(""));
-      else if (t === "str" || t === "e") val = xmlDec(v || "");
-      else if (v != null) val = Number(v);
-      row[col(ref)] = val;
+      else if (t === "inlineStr") val = textosT(is);
+      else if (t === "str" || t === "e" || t === "d") val = xmlDec(v || "");
+      else if (t === "b") val = v === "1";
+      else if (v != null && v !== "") { const n = Number(v); val = isFinite(n) ? n : xmlDec(v); }
+      row[ci] = val;
     }
   }
   for (let i = 0; i < grid.length; i++) grid[i] = grid[i] || [];
   return grid;
+}
+// lê o relatório: usa a aba que tiver o cabeçalho Data/Quantidade/Total (senão a primeira, com colunas padrão)
+function analisaPlanilha(buf) {
+  const abas = readXlsx(buf, true);
+  const comCab = abas.find((g) => g.slice(0, 40).some((r) => { const n = r.map((c) => norm(c)); return n.some((c) => c.startsWith("data")) && n.some((c) => /quantidade|qtd|qtde/.test(c)) && n.some((c) => /^total\b/.test(c)); }));
+  return aggregateAnalitico(comCab || abas[0]);
+}
+// estrutura da planilha para o log, sem números de venda: só os textos das primeiras linhas
+function estruturaPlanilha(grid) {
+  const linhas = grid.slice(0, 12).map((r, i) => `${i + 1}: ${r.map((c) => (typeof c === "number" ? "#" : String(c).slice(0, 25))).join(" | ")}`);
+  return `${grid.length} linhas · ${linhas.join(" // ")}`.slice(0, 1500);
 }
 
 // ── Relatório Analítico → resumo (mesmas regras do importador do app: vParseAnalitico) ──
@@ -138,15 +176,21 @@ function aggregateAnalitico(grid) {
     const di = row.findIndex((c) => c === "data" || c.startsWith("data")), qi = row.findIndex((c) => /quantidade|qtd|qtde/.test(c)), ti = row.findIndex((c) => /^total\b/.test(c));
     if (di > -1 && qi > -1 && ti > -1) { hi = i; cD = di; cP = row.findIndex((c) => /produto|descri|item|ingresso/.test(c)); if (cP < 0) cP = di + 1; cQ = qi; cT = ti; cU = row.findIndex((c) => /unit/.test(c)); break; }
   }
-  if (hi < 0) throw new Error("Cabeçalho do Relatório Analítico não encontrado (Data · Produto · Quantidade · Total)");
+  // sem cabeçalho reconhecível: mesmas colunas padrão do importador do app (Data, Produto, Qtd, -, Total)
+  if (hi < 0) log(`  aviso: cabeçalho não encontrado — usando colunas padrão do relatório (Data · Produto · Quantidade · Valor · Total). Planilha: ${estruturaPlanilha(grid)}`);
   const out = { fonte: "ticketmaker", total: 0, valorTotal: 0, cortesias: 0, emitidos: 0, totalBruto: 0, porDia: {}, porTipo: {}, porTipoTodos: {}, porSetor: {}, cortesiasPorTipo: {}, linhas: 0 };
-  let cur = null;
+  let cur = null, ruins = 0, totalPlanilha = null;
   for (let i = hi + 1; i < grid.length; i++) {
     const r = grid[i], d = isoData(r[cD]); if (d) cur = d;
     const prod = String(r[cP] ?? "").trim(), a = String(r[cD] ?? "").trim();
-    if (!cur || !prod || /^(sub-?total|total)\b/i.test(prod) || /^(sub-?total|total)\b/i.test(a)) continue;
+    // linha "Total" geral do próprio relatório (não o Sub-total do dia): guardada para conferência
+    if ((/^total\b/i.test(prod) || /^total\b/i.test(a)) && !/sub/i.test(prod + a)) totalPlanilha = { q: numBR(r[cQ]), v: numBR(r[cT]) };
+    if (!cur || !prod || !/\p{L}/u.test(prod) || /^(sub-?total|total)\b/i.test(prod) || /^(sub-?total|total)\b/i.test(a)) continue;
     const q = numBR(r[cQ]), v = numBR(r[cT]); if (!q && !v) continue;
     out.linhas++;
+    // conferência linha a linha: quantidade inteira e, havendo valor unitário, quantidade × unitário = total
+    const u = cU >= 0 ? numBR(r[cU]) : 0;
+    if (!Number.isInteger(q) || q < 0 || (u > 0 && Math.abs(q * u - v) > Math.max(1, v * 0.02))) ruins++;
     if (/cortesia/i.test(prod)) { out.cortesias += q; out.cortesiasPorTipo[prod] = (out.cortesiasPorTipo[prod] || 0) + q; continue; } // regra do app: cortesia não é ingresso vendido
     const D = (out.porDia[cur] = out.porDia[cur] || { qtd: 0, valor: 0, cortesias: 0 });
     D.qtd += q; D.valor = Math.round((D.valor + v) * 100) / 100;
@@ -155,7 +199,14 @@ function aggregateAnalitico(grid) {
   }
   out.porTipoTodos = JSON.parse(JSON.stringify(out.porTipo));
   out.emitidos = out.total + out.cortesias; out.totalBruto = out.emitidos;
-  if (!out.linhas) throw new Error("Relatório sem linhas de venda — nada gravado");
+  if (!out.linhas) { log(`  planilha: ${estruturaPlanilha(grid)}`); throw new Error("Relatório sem linhas de venda reconhecidas — nada gravado"); }
+  // dados financeiros: só grava se os números baterem
+  if (ruins > 0) { log(`  planilha: ${estruturaPlanilha(grid)}`); throw new Error(`${ruins} de ${out.linhas} linhas com quantidade × valor que não fecha — leitura da planilha não confiável, nada gravado`); }
+  if (totalPlanilha) {
+    const okQ = Math.abs(totalPlanilha.q - out.emitidos) < 0.5 || Math.abs(totalPlanilha.q - out.total) < 0.5, okV = Math.abs(totalPlanilha.v - out.valorTotal) < 0.05;
+    if (!okQ || !okV) { log(`  planilha: ${estruturaPlanilha(grid)}`); throw new Error(`a soma lida (${out.emitidos} ingressos, R$ ${out.valorTotal}) não bate com a linha Total do relatório (${totalPlanilha.q}, R$ ${totalPlanilha.v}) — nada gravado`); }
+    out.conferido = true;
+  }
   return out;
 }
 
@@ -636,7 +687,7 @@ async function main() {
         // abre o relatório do evento e exporta; se uma janela trocar de página no meio, refaz do início (1 vez)
         const baixa = async (opc) => {
           for (let t = 0; ; t++) {
-            try { await abreRelatorioDoEvento(page, ev, opc); return aggregateAnalitico(readXlsx(await exportaAnalitico(page))); }
+            try { await abreRelatorioDoEvento(page, ev, opc); return analisaPlanilha(await exportaAnalitico(page)); }
             catch (e) { if (!(e instanceof PaginaMudou) || t >= 1) throw e; log(`  ${e.message} — refazendo`); }
           }
         };
@@ -654,7 +705,7 @@ async function main() {
         agg.atualizadoEm = new Date().toISOString();
         tratarBloqueio = null;
         mapa[ev.id_event] = agg;
-        log(`  -> ${agg.total} vendidos${agg.cortesias ? ` + ${agg.cortesias} cortesias` : ""}, ${Object.keys(agg.porDia).length} dias de venda, ${Object.keys(agg.porTipo).length} tipos de ingresso`);
+        log(`  -> ${agg.total} vendidos${agg.cortesias ? ` + ${agg.cortesias} cortesias` : ""}, ${Object.keys(agg.porDia).length} dias de venda, ${Object.keys(agg.porTipo).length} tipos de ingresso${agg.conferido ? " — confere com a linha Total do relatório" : ""}`);
       } catch (e) {
         tratarBloqueio = null;
         const msg1 = String(e.message).split("\n")[0];
@@ -678,4 +729,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch((e) => { console.error("Erro fatal:", e.message); process.exit(1); });
-module.exports = { readXlsx, aggregateAnalitico, numBR, isoData };
+module.exports = { readXlsx, aggregateAnalitico, analisaPlanilha, numBR, isoData };
