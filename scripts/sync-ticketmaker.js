@@ -237,7 +237,8 @@ async function login(page, sessao) {
 async function escolheEvento(page, ev) {
   const nomeRe = new RegExp(esc(ev.tmEvento).replace(/\s+/g, "\\s+"), "i");
   // o painel pode já abrir a janela "selecionar evento" sozinho (logo após o login); se não, abre por "Meus eventos"
-  const dialogo = () => page.locator('[role="dialog"]:visible, .modal.show').first();
+  const dialogo = () => page.locator('#modalSelecionarEvento:visible, [role="dialog"]:visible, .modal.show:visible').first();
+  const conteudo = async () => dialogo().evaluate((e) => (e.id ? "#" + e.id + " " : "") + (e.innerText || "").replace(/\s+/g, " ").slice(0, 1500)).catch(() => "");
   let aberto = await dialogo().isVisible().catch(() => false);
   const jaNele = await page.getByText(nomeRe).first().isVisible().catch(() => false);
   if (!aberto) {
@@ -248,19 +249,31 @@ async function escolheEvento(page, ev) {
   dbg(aberto ? "janela de seleção de evento aberta" : "sem janela de seleção (procura na página)");
   await page.waitForTimeout(800);
   let escopo = aberto ? dialogo() : page;
-  // a lista da janela pode carregar depois de aberta: espera o nome aparecer (até 15 s)
-  let achou = await escopo.getByText(nomeRe).first().waitFor({ state: "visible", timeout: 15000 }).then(() => true).catch(() => false);
+  // a lista da janela pode carregar depois de aberta: espera o nome aparecer (até 20 s)
+  let achou = await escopo.getByText(nomeRe).first().waitFor({ state: "visible", timeout: 20000 }).then(() => true).catch(() => false);
+  if (aberto) dbg(`conteúdo da janela: ${await conteudo()}`);
   if (!achou && aberto) {
-    // janela com campo de busca: digita o nome do evento
-    const busca = dialogo().locator('input[type="search"], input[type="text"], input:not([type])').first();
-    if (await busca.isVisible().catch(() => false)) {
-      await busca.fill(ev.tmEvento); dbg("digitou o nome na busca da janela");
-      achou = await escopo.getByText(nomeRe).first().waitFor({ state: "visible", timeout: 10000 }).then(() => true).catch(() => false);
+    // rola a lista (pode carregar ao rolar)
+    await dialogo().evaluate((e) => { e.querySelectorAll("*").forEach((x) => { if (x.scrollHeight > x.clientHeight + 20) x.scrollTop = x.scrollHeight; }); }).catch(() => {});
+    await page.waitForTimeout(1500);
+    achou = await escopo.getByText(nomeRe).first().isVisible().catch(() => false);
+  }
+  if (!achou && aberto) {
+    // campo de busca da janela (ignora campos só-leitura, como o filtro de período)
+    const campos = dialogo().locator('input:not([readonly]):not([disabled]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="date"])');
+    const nCampos = await campos.count().catch(() => 0);
+    for (let i = 0; i < nCampos && !achou; i++) {
+      const c = campos.nth(i);
+      if (!(await c.isVisible().catch(() => false))) continue;
+      const ok = await c.fill(ev.tmEvento, { timeout: 5000 }).then(() => true).catch(() => false);
+      if (!ok) continue;
+      await c.press("Enter").catch(() => {});
+      dbg(`digitou o nome no campo ${i + 1} da janela`);
+      achou = await escopo.getByText(nomeRe).first().waitFor({ state: "visible", timeout: 8000 }).then(() => true).catch(() => false);
     }
   }
   if (!achou) {
-    const txt = aberto ? await dialogo().evaluate((e) => (e.id ? "#" + e.id + " " : "") + (e.innerText || "").replace(/\s+/g, " ").slice(0, 900)).catch(() => "") : "";
-    dbg(`nome não apareceu na janela. Conteúdo da janela: ${txt}`);
+    log(`  nome não apareceu na janela.${aberto ? " Conteúdo agora: " + (await conteudo()) : ""}`);
     if (aberto) escopo = page;   // tenta na página toda
   }
   // escolhe o item que tem o nome (e a data, se informada)
