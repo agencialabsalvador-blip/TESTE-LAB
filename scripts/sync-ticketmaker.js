@@ -174,7 +174,7 @@ async function clicaTexto(page, re, rotulo, { timeout = 15000, opcional = false 
     await page.waitForTimeout(500);
   }
   if (opcional) return false;
-  dbg(`não achei "${rotulo}". Botões/links visíveis: ${JSON.stringify(await textos(page))}`);
+  log(`  não achei "${rotulo}". Botões/links visíveis: ${JSON.stringify(await textos(page))}`);
   throw new Error(`Não encontrei "${rotulo}" na página (${new URL(page.url()).pathname})`);
 }
 // campo do código: o específico, se houver; senão o único campo de texto visível da tela de verificação
@@ -234,53 +234,115 @@ async function login(page, sessao) {
   }
   log("  login ok");
 }
-async function escolheEvento(page, ev) {
-  const nomeRe = new RegExp(esc(ev.tmEvento).replace(/\s+/g, "\\s+"), "i");
-  // o painel pode já abrir a janela "selecionar evento" sozinho (logo após o login); se não, abre por "Meus eventos"
-  const dialogo = () => page.locator('#modalSelecionarEvento:visible, [role="dialog"]:visible, .modal.show:visible').first();
-  const conteudo = async () => dialogo().evaluate((e) => (e.id ? "#" + e.id + " " : "") + (e.innerText || "").replace(/\s+/g, " ").slice(0, 1500)).catch(() => "");
-  let aberto = await dialogo().isVisible().catch(() => false);
-  const jaNele = await page.getByText(nomeRe).first().isVisible().catch(() => false);
-  if (!aberto) {
-    await clicaTexto(page, /meus eventos/i, "Meus eventos", { opcional: jaNele, timeout: 15000 });
-    await page.waitForTimeout(1200);
-    aberto = await dialogo().isVisible().catch(() => false);
-  }
-  dbg(aberto ? "janela de seleção de evento aberta" : "sem janela de seleção (procura na página)");
+// ── navegação no painel ─────────────────────────────────────────────────────
+// Como o painel funciona (visto no site): o evento ativo fica guardado na conta. O nome dele aparece no
+// título do relatório ("Analítico de Vendas - Pagode dos Desejos"). Para trocar de evento usa-se o botão
+// "Meus eventos" (abre a janela #modalSelecionarEvento). A barra lateral #filterSidebar do Dashboard
+// também é um "dialog", mas é só de filtros — é ignorada.
+const SEM_FILTRO = ':not(.offcanvas):not([id*="filter" i])';
+const janelaEventos = (page) => page.locator(`#modalSelecionarEvento:visible, .modal.show:visible${SEM_FILTRO}, [role="dialog"]:visible${SEM_FILTRO}`).first();
+// rótulo de botão/menu: aceita ícones e espaços em volta (ex.: "⬇ Exportar", "Relatórios ⌄")
+const rotulo = (txt) => new RegExp(`^[^\\p{L}\\p{N}]*${txt.replace(/ /g, "\\s+")}[^\\p{L}\\p{N}]*$`, "iu");
+const limpa = (s, n = 1500) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
+
+// retrato da tela para o log quando algo não sai como esperado (só rótulos e títulos — nada de tabelas)
+async function retrato(page, onde) {
+  const r = await page.evaluate(() => {
+    const vis = (e) => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+    const t = (e) => (e.innerText || e.value || e.getAttribute("placeholder") || e.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 50);
+    return {
+      titulos: [...document.querySelectorAll("h1,h2,h3,h4,h5,.page-title,.card-title,.modal-title")].filter(vis).map(t).filter(Boolean).slice(0, 12),
+      janelas: [...document.querySelectorAll('[role="dialog"],.modal,.offcanvas')].filter(vis).map((e) => `${e.id ? "#" + e.id : e.className.toString().slice(0, 40)}`),
+      botoes: [...document.querySelectorAll("button,a,[role=button],[role=menuitem]")].filter(vis).map(t).filter((x) => x && x.length < 45).slice(0, 60),
+    };
+  }).catch((e) => ({ erro: e.message }));
+  log(`  [tela ${onde}] endereço: ${new URL(page.url()).pathname} | ${JSON.stringify(r)}`);
+}
+
+// nome do evento ativo, lido do título do relatório ("Analítico de Vendas - <evento>")
+async function eventoDoRelatorio(page) {
+  const el = page.getByText(/anal[ií]tico de vendas\s*[-–—]\s*\S/i).first();
+  if (!(await el.waitFor({ state: "visible", timeout: 15000 }).then(() => true).catch(() => false))) return null;
+  const t = limpa(await el.innerText().catch(() => ""), 200);
+  const m = t.match(/anal[ií]tico de vendas\s*[-–—]\s*(.+)$/i);
+  return m ? m[1].trim() : null;
+}
+
+async function abreRelatorio(page) {
+  await clicaTexto(page, rotulo("relat[oó]rios"), "Relatórios");
   await page.waitForTimeout(800);
-  let escopo = aberto ? dialogo() : page;
-  // a lista da janela pode carregar depois de aberta: espera o nome aparecer (até 20 s)
-  let achou = await escopo.getByText(nomeRe).first().waitFor({ state: "visible", timeout: 20000 }).then(() => true).catch(() => false);
-  if (aberto) dbg(`conteúdo da janela: ${await conteudo()}`);
-  if (!achou && aberto) {
-    // rola a lista (pode carregar ao rolar)
-    await dialogo().evaluate((e) => { e.querySelectorAll("*").forEach((x) => { if (x.scrollHeight > x.clientHeight + 20) x.scrollTop = x.scrollHeight; }); }).catch(() => {});
-    await page.waitForTimeout(1500);
-    achou = await escopo.getByText(nomeRe).first().isVisible().catch(() => false);
+  await clicaTexto(page, rotulo("anal[ií]tico de vendas"), "Analítico de Vendas");
+  await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
+  await page.waitForTimeout(1500);
+  dbg(`relatório aberto: ${new URL(page.url()).pathname}`);
+}
+
+// escolhe o evento dentro da janela "Meus eventos" (lista de cartões/linhas, <select> ou combo com busca)
+async function selecionaNaJanela(page, ev, nomeRe) {
+  const jan = janelaEventos(page);
+  const temData = (s) => !ev.tmData || String(s).includes(ev.tmData);
+  // espera a janela carregar algo com o nome (lista pode vir depois)
+  const fim = Date.now() + 20000;
+  while (Date.now() < fim) {
+    const txt = await jan.innerText().catch(() => "");
+    const nOpt = await jan.locator("select option").count().catch(() => 0);
+    if (nomeRe.test(txt) || nOpt > 1) break;
+    await page.waitForTimeout(700);
   }
-  if (!achou && aberto) {
-    // campo de busca da janela (ignora campos só-leitura, como o filtro de período)
-    const campos = dialogo().locator('input:not([readonly]):not([disabled]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="date"])');
-    const nCampos = await campos.count().catch(() => 0);
-    for (let i = 0; i < nCampos && !achou; i++) {
-      const c = campos.nth(i);
-      if (!(await c.isVisible().catch(() => false))) continue;
-      const ok = await c.fill(ev.tmEvento, { timeout: 5000 }).then(() => true).catch(() => false);
-      if (!ok) continue;
-      await c.press("Enter").catch(() => {});
-      dbg(`digitou o nome no campo ${i + 1} da janela`);
-      achou = await escopo.getByText(nomeRe).first().waitFor({ state: "visible", timeout: 8000 }).then(() => true).catch(() => false);
+  const idJan = await jan.getAttribute("id").catch(() => null);
+  log(`  janela de eventos: ${idJan ? "#" + idJan + " | " : ""}${limpa(await jan.innerText().catch(() => ""), 1200)}`);
+
+  // (a) <select> nativo com os eventos
+  const sels = jan.locator("select");
+  for (let i = 0, n = await sels.count().catch(() => 0); i < n; i++) {
+    const opts = await sels.nth(i).locator("option").evaluateAll((os) => os.map((o) => ({ v: o.value, t: (o.textContent || "").replace(/\s+/g, " ").trim() })));
+    const comNome = opts.filter((o) => nomeRe.test(o.t));
+    if (!comNome.length) continue;
+    const alvo = comNome.filter((o) => temData(o.t));
+    const escolhido = alvo.length ? alvo[0] : comNome.length === 1 ? comNome[0] : null;
+    if (!escolhido) throw new Error(`Há ${comNome.length} eventos "${ev.tmEvento}" e nenhum com a data "${ev.tmData}": ${comNome.map((o) => o.t).join(" | ")}`);
+    await sels.nth(i).selectOption(escolhido.v);
+    log(`  escolhido na lista: ${escolhido.t}`);
+    return confirmaJanela(page);
+  }
+
+  // (b) combo com busca (select2 / choices / ng-select): abre e procura a opção
+  const combo = jan.locator('[role="combobox"], .select2-selection, .choices, .ng-select, .vs__dropdown-toggle').first();
+  if (!nomeRe.test(await jan.innerText().catch(() => "")) && (await combo.isVisible().catch(() => false))) {
+    await combo.click().catch(() => {});
+    const campo = page.locator('.select2-search__field:visible, .choices__input--cloned:visible, .ng-input input:visible, input[role="combobox"]:visible').first();
+    if (await campo.isVisible().catch(() => false)) await campo.fill(ev.tmEvento).catch(() => {});
+    await page.waitForTimeout(1500);
+    const ops = page.getByRole("option", { name: nomeRe });
+    const lista = [];
+    for (let i = 0, n = await ops.count().catch(() => 0); i < n; i++) lista.push({ el: ops.nth(i), t: limpa(await ops.nth(i).innerText().catch(() => ""), 160) });
+    if (lista.length) {
+      const alvo = lista.filter((o) => temData(o.t));
+      const escolhido = alvo.length ? alvo[0] : lista.length === 1 ? lista[0] : null;
+      if (!escolhido) throw new Error(`Há ${lista.length} eventos "${ev.tmEvento}" e nenhum com a data "${ev.tmData}": ${lista.map((o) => o.t).join(" | ")}`);
+      await escolhido.el.click();
+      log(`  escolhido na lista: ${escolhido.t}`);
+      return confirmaJanela(page);
     }
   }
-  if (!achou) {
-    log(`  nome não apareceu na janela.${aberto ? " Conteúdo agora: " + (await conteudo()) : ""}`);
-    if (aberto) escopo = page;   // tenta na página toda
+
+  // (c) campo de busca livre (ignora campos só-leitura, como o filtro de período)
+  if (!nomeRe.test(await jan.innerText().catch(() => ""))) {
+    const campos = jan.locator('input:not([readonly]):not([disabled]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="date"])');
+    for (let i = 0, n = await campos.count().catch(() => 0); i < n; i++) {
+      const c = campos.nth(i);
+      if (!(await c.isVisible().catch(() => false))) continue;
+      if (!(await c.fill(ev.tmEvento, { timeout: 5000 }).then(() => true).catch(() => false))) continue;
+      await c.press("Enter").catch(() => {});
+      dbg(`digitou o nome no campo ${i + 1} da janela`);
+      if (await jan.getByText(nomeRe).first().waitFor({ state: "visible", timeout: 8000 }).then(() => true).catch(() => false)) break;
+    }
   }
-  // escolhe o item que tem o nome (e a data, se informada)
-  const cands = escopo.getByText(nomeRe);
-  const n = await cands.count();
+
+  // (d) lista de cartões/linhas com o nome
+  const cands = jan.getByText(nomeRe);
   const opcoes = [];
-  for (let i = 0; i < n; i++) {
+  for (let i = 0, n = await cands.count().catch(() => 0); i < n; i++) {
     const el = cands.nth(i); if (!(await el.isVisible().catch(() => false))) continue;
     // sobe até a "linha" do evento: para antes de um bloco que já contenha outro evento com o mesmo nome
     const bloco = await el.evaluate((e, src) => {
@@ -290,39 +352,98 @@ async function escolheEvento(page, ev) {
         if ((t.match(re) || []).length > 1 || t.length > 300) break;
         best = p; x = p;
       }
+      best.setAttribute("data-tm-linha", "1");
       return (best.innerText || "").replace(/\s+/g, " ").slice(0, 160);
     }, nomeRe.source);
     opcoes.push({ el, bloco });
   }
-  dbg(`eventos encontrados com esse nome: ${JSON.stringify(opcoes.map((o) => o.bloco))}`);
-  let alvo = opcoes;
-  if (ev.tmData) alvo = opcoes.filter((o) => o.bloco.includes(ev.tmData));
-  if (!alvo.length && opcoes.length === 1) { log(`  data "${ev.tmData}" não aparece na lista; só existe um evento com esse nome — usando ele.`); alvo = opcoes; }
-  if (!alvo.length && opcoes.length > 1) throw new Error(`Há ${opcoes.length} eventos "${ev.tmEvento}" e nenhum com a data "${ev.tmData}": ${opcoes.map((o) => o.bloco.slice(0, 60)).join(" | ")}`);
-  if (!alvo.length) { if (jaNele && !ev.tmData) return; throw new Error(`Evento "${ev.tmEvento}${ev.tmData ? " " + ev.tmData : ""}" não encontrado em Meus eventos`); }
-  if (alvo.length > 1 && ev.tmData == null) log(`  atenção: ${alvo.length} eventos com esse nome — usando o primeiro. Informe tmData para escolher a edição.`);
-  await alvo[0].el.click();
+  if (!opcoes.length) { await retrato(page, "janela sem o evento"); throw new Error(`Evento "${ev.tmEvento}" não aparece na janela Meus eventos`); }
+  const alvo = opcoes.filter((o) => temData(o.bloco));
+  const escolhido = alvo.length ? alvo[0] : opcoes.length === 1 ? opcoes[0] : null;
+  if (!escolhido) throw new Error(`Há ${opcoes.length} eventos "${ev.tmEvento}" e nenhum com a data "${ev.tmData}": ${opcoes.map((o) => o.bloco.slice(0, 60)).join(" | ")}`);
+  if (!alvo.length) log(`  data "${ev.tmData}" não aparece na janela; só existe um "${ev.tmEvento}" — usando ele.`);
+  log(`  escolhido na janela: ${escolhido.bloco}`);
+  await escolhido.el.click();
   await page.waitForTimeout(1200);
-  // se a janela continuar aberta, confirma (alguns painéis pedem "Selecionar"/"Acessar")
-  if (aberto && (await dialogo().isVisible().catch(() => false))) {
-    const ok = dialogo().getByRole("button", { name: /selecionar|confirmar|acessar|entrar|abrir|ok/i }).first();
+  // se a linha tem botão próprio (Acessar/Selecionar) e a janela segue aberta, usa ele
+  if (await jan.isVisible().catch(() => false)) {
+    const b = escolhido.el.locator('xpath=ancestor-or-self::*[@data-tm-linha="1"]').locator("button, a").first();
+    if (await b.isVisible().catch(() => false)) { await b.click().catch(() => {}); dbg("clicou no botão da linha do evento"); await page.waitForTimeout(1200); }
+  }
+  return confirmaJanela(page);
+}
+async function confirmaJanela(page) {
+  const jan = janelaEventos(page);
+  await page.waitForTimeout(800);
+  if (await jan.isVisible().catch(() => false)) {
+    const ok = jan.getByRole("button", { name: /selecionar|confirmar|acessar|entrar|abrir|trocar|alterar|aplicar|^ok$|^ir$/i }).first();
     if (await ok.isVisible().catch(() => false)) { await ok.click(); dbg("confirmou a seleção do evento"); }
   }
-  await dialogo().waitFor({ state: "hidden", timeout: 15000 }).catch(() => dbg("janela de evento ainda visível após escolher"));
-  await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {});
+  await jan.waitFor({ state: "hidden", timeout: 15000 }).catch(() => log("  aviso: a janela de eventos continuou aberta"));
+  await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
   await page.waitForTimeout(1500);
-  dbg(`evento aberto: ${new URL(page.url()).pathname}`);
 }
+
+// garante que o relatório aberto é o do evento pedido (troca de evento se precisar) — nunca exporta outro evento
+// data do evento a partir de tmData ("12/12" ou "12/12/2026"); sem ano = a ocorrência mais próxima (até 30 dias atrás)
+function dataEvento(tmData) {
+  const m = String(tmData || "").match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?/); if (!m) return null;
+  const hoje = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10);   // horário da Bahia
+  const mk = (a) => `${a}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  if (m[3]) return mk(m[3].length === 2 ? "20" + m[3] : m[3]);
+  const ano = +hoje.slice(0, 4), lim = new Date(Date.parse(hoje) - 30 * 864e5).toISOString().slice(0, 10);
+  return mk(ano) >= lim ? mk(ano) : mk(ano + 1);
+}
+const somaDias = (iso, n) => new Date(Date.parse(iso) + n * 864e5).toISOString().slice(0, 10);
+// a planilha é da edição certa? (o título do relatório não traz a data): vendas não podem passar do dia do
+// evento, e a última venda tem que ser recente (edições antigas param de vender meses antes)
+function confereEdicao(agg, ev) {
+  const D = dataEvento(ev.tmData); if (!D) return null;
+  const dias = Object.keys(agg.porDia).sort(); if (!dias.length) return "planilha sem vendas";
+  const ult = dias[dias.length - 1], hoje = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10);
+  if (ult > somaDias(D, 1)) return `há vendas em ${ult}, depois do evento (${D})`;
+  const ref = hoje < D ? hoje : D;
+  if (ult < somaDias(ref, -45)) return `última venda em ${ult}, muito antes de ${ref}`;
+  return null;
+}
+
+async function abreRelatorioDoEvento(page, ev, { forcarTroca = false } = {}) {
+  const nomeRe = new RegExp(esc(ev.tmEvento).replace(/\s+/g, "\\s+"), "i");
+  // logo após o login o painel pode abrir a janela de eventos sozinho: escolhe nela
+  // (se não der para escolher nela, fecha e segue: o título do relatório e a conferência da edição decidem)
+  if (!forcarTroca && (await janelaEventos(page).isVisible().catch(() => false))) {
+    dbg("janela de eventos aberta ao entrar");
+    try { await selecionaNaJanela(page, ev, nomeRe); }
+    catch (e) {
+      log(`  não escolhi na janela que abriu sozinha (${e.message}) — fechando e conferindo o evento ativo`);
+      await janelaEventos(page).locator('.btn-close, [data-bs-dismiss="modal"], [data-dismiss="modal"], button[aria-label*="fechar" i], button[aria-label*="close" i]').first().click({ timeout: 3000 }).catch(() => page.keyboard.press("Escape"));
+      await page.waitForTimeout(1000);
+    }
+  }
+  await abreRelatorio(page);
+  let atual = await eventoDoRelatorio(page);
+  dbg(`evento ativo no painel: ${atual}`);
+  if (!atual || !nomeRe.test(atual) || forcarTroca) {
+    log(`  evento ativo no painel: "${atual || "?"}" — trocando para "${ev.tmEvento}" em Meus eventos`);
+    await clicaTexto(page, /meus eventos/i, "Meus eventos");
+    if (!(await janelaEventos(page).waitFor({ state: "visible", timeout: 15000 }).then(() => true).catch(() => false))) {
+      await retrato(page, "após Meus eventos"); throw new Error("A janela Meus eventos não abriu");
+    }
+    await selecionaNaJanela(page, ev, nomeRe);
+    await abreRelatorio(page);
+    atual = await eventoDoRelatorio(page);
+    if (!atual || !nomeRe.test(atual)) { await retrato(page, "relatório"); throw new Error(`O relatório aberto é de "${atual || "?"}", não de "${ev.tmEvento}" — nada gravado`); }
+  }
+  log(`  relatório: Analítico de Vendas - ${atual}`);
+}
+
 async function exportaAnalitico(page) {
-  await clicaTexto(page, /^relat[oó]rios$/i, "Relatórios");
-  await page.waitForTimeout(800);
-  await clicaTexto(page, /anal[ií]tico de vendas/i, "Analítico de Vendas");
-  await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {});
-  await clicaTexto(page, /gerar relat[oó]rio/i, "Gerar Relatório");
+  await clicaTexto(page, rotulo("gerar relat[oó]rio"), "Gerar Relatório");
   await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
   await page.waitForTimeout(2500);
   const dl = page.waitForEvent("download", { timeout: 60000 });
-  await clicaTexto(page, /^exportar$/i, "Exportar");
+  dl.catch(() => {});
+  await clicaTexto(page, rotulo("exportar"), "Exportar");
   // alguns painéis abrem um menu (Excel/PDF/CSV) antes de baixar
   await clicaTexto(page, /excel|xlsx/i, "Excel", { opcional: true, timeout: 3000 });
   const d = await dl;
@@ -360,13 +481,25 @@ async function main() {
       const ant = (config.resultados || {})[ev.id_event];
       try {
         if (!ev.tmEvento) throw new Error("falta tmEvento (nome do evento no painel)");
-        await escolheEvento(page, ev);
-        const agg = aggregateAnalitico(readXlsx(await exportaAnalitico(page)));
+        await abreRelatorioDoEvento(page, ev);
+        let agg = aggregateAnalitico(readXlsx(await exportaAnalitico(page)));
+        let erroEd = confereEdicao(agg, ev);
+        if (erroEd) {
+          log(`  a planilha parece ser de outra edição (${erroEd}) — escolhendo ${ev.tmData} em Meus eventos`);
+          await abreRelatorioDoEvento(page, ev, { forcarTroca: true });
+          agg = aggregateAnalitico(readXlsx(await exportaAnalitico(page)));
+          erroEd = confereEdicao(agg, ev);
+          if (erroEd) throw new Error(`planilha não é da edição ${ev.tmData} (${erroEd}) — nada gravado`);
+        }
+        // trava de segurança: vendas de um evento não caem de uma rodada para outra; queda grande = planilha errada
+        if (ant && ant.total > 0 && agg.total < ant.total * 0.9)
+          throw new Error(`total caiu de ${ant.total} para ${agg.total} — parece outro evento/edição; nada gravado`);
         agg.atualizadoEm = new Date().toISOString();
         mapa[ev.id_event] = agg;
         log(`  -> ${agg.total} vendidos${agg.cortesias ? ` + ${agg.cortesias} cortesias` : ""}, ${Object.keys(agg.porDia).length} dias de venda, ${Object.keys(agg.porTipo).length} tipos de ingresso`);
       } catch (e) {
         log(`  FALHOU: ${e.message} — mantém os dados anteriores.`);
+        await retrato(page, "na falha");
         falhas.push(`${ev.id_event}: ${e.message}`);
         if (ant) mapa[ev.id_event] = { ...ant, ultimoErro: { em: new Date().toISOString(), msg: String(e.message).slice(0, 200) } };
         await page.goto(TM_URL, { waitUntil: "domcontentloaded" }).catch(() => {});
