@@ -239,15 +239,30 @@ async function escolheEvento(page, ev) {
   // o painel pode já abrir a janela "selecionar evento" sozinho (logo após o login); se não, abre por "Meus eventos"
   const dialogo = () => page.locator('[role="dialog"]:visible, .modal.show').first();
   let aberto = await dialogo().isVisible().catch(() => false);
+  const jaNele = await page.getByText(nomeRe).first().isVisible().catch(() => false);
   if (!aberto) {
-    const jaNele = await page.getByText(nomeRe).first().isVisible().catch(() => false);
     await clicaTexto(page, /meus eventos/i, "Meus eventos", { opcional: jaNele, timeout: 15000 });
     await page.waitForTimeout(1200);
     aberto = await dialogo().isVisible().catch(() => false);
   }
   dbg(aberto ? "janela de seleção de evento aberta" : "sem janela de seleção (procura na página)");
   await page.waitForTimeout(800);
-  const escopo = aberto ? dialogo() : page;
+  let escopo = aberto ? dialogo() : page;
+  // a lista da janela pode carregar depois de aberta: espera o nome aparecer (até 15 s)
+  let achou = await escopo.getByText(nomeRe).first().waitFor({ state: "visible", timeout: 15000 }).then(() => true).catch(() => false);
+  if (!achou && aberto) {
+    // janela com campo de busca: digita o nome do evento
+    const busca = dialogo().locator('input[type="search"], input[type="text"], input:not([type])').first();
+    if (await busca.isVisible().catch(() => false)) {
+      await busca.fill(ev.tmEvento); dbg("digitou o nome na busca da janela");
+      achou = await escopo.getByText(nomeRe).first().waitFor({ state: "visible", timeout: 10000 }).then(() => true).catch(() => false);
+    }
+  }
+  if (!achou) {
+    const txt = aberto ? await dialogo().evaluate((e) => (e.id ? "#" + e.id + " " : "") + (e.innerText || "").replace(/\s+/g, " ").slice(0, 900)).catch(() => "") : "";
+    dbg(`nome não apareceu na janela. Conteúdo da janela: ${txt}`);
+    if (aberto) escopo = page;   // tenta na página toda
+  }
   // escolhe o item que tem o nome (e a data, se informada)
   const cands = escopo.getByText(nomeRe);
   const n = await cands.count();
