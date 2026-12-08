@@ -34,7 +34,7 @@ jobs:
           key: playwright-1.49.1-chromium
       - name: Instala o navegador (Playwright)
         run: |
-          npm install --no-save --no-package-lock playwright@1.49.1
+          npm install --no-save --no-package-lock playwright@1.49.1 web-push@3.6.7
           npx playwright install --with-deps chromium
       - run: node scripts/sync-ticketmaker.js
         env:
@@ -44,3 +44,13 @@ jobs:
           TM_SENHA: ${{ secrets.TM_SENHA }}
           TM_CODIGO: ${{ inputs.codigo }}
           DEBUG_TM: ${{ inputs.diagnostico }}
+      # avisos do app (mesmos do sino) enviados como notificação para os aparelhos inscritos
+      - name: Notificações do app
+        if: always()
+        continue-on-error: true
+        run: node scripts/push-avisos.js
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          VAPID_PUBLIC: ${{ secrets.VAPID_PUBLIC }}
+          VAPID_PRIVATE: ${{ secrets.VAPID_PRIVATE }}
