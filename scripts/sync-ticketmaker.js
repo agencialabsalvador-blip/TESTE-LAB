@@ -163,13 +163,29 @@ function aggregateAnalitico(grid) {
 async function textos(page) {
   return page.evaluate(() => [...document.querySelectorAll("button,a,[role=menuitem],[role=button],li")].filter((e) => e.offsetParent).map((e) => (e.innerText || "").trim().replace(/\s+/g, " ")).filter((t) => t && t.length < 60).slice(0, 80));
 }
+// se uma janela (ex.: "Meus eventos", que o painel abre sozinho alguns segundos depois de carregar) ficar na
+// frente do que o robô quer clicar, esta função é chamada para resolvê-la antes de tentar de novo
+let tratarBloqueio = null;
+class PaginaMudou extends Error {}
 async function clicaTexto(page, re, rotulo, { timeout = 15000, opcional = false } = {}) {
   const alvos = [page.getByRole("button", { name: re }), page.getByRole("link", { name: re }), page.getByRole("menuitem", { name: re }), page.getByText(re)];
-  const fim = Date.now() + timeout;
+  let fim = Date.now() + timeout, bloqueios = 0;
   while (Date.now() < fim) {
     for (const loc of alvos) {
       const n = await loc.count().catch(() => 0);
-      for (let i = 0; i < n; i++) { const el = loc.nth(i); if (await el.isVisible().catch(() => false)) { await el.click(); dbg(`clicou: ${rotulo}`); return true; } }
+      for (let i = 0; i < n; i++) {
+        const el = loc.nth(i); if (!(await el.isVisible().catch(() => false))) continue;
+        try { await el.click({ timeout: 8000 }); dbg(`clicou: ${rotulo}`); return true; }
+        catch (e) {
+          if (!/intercepts pointer events/i.test(e.message) || !tratarBloqueio || bloqueios >= 2) throw e;
+          bloqueios++;
+          log(`  uma janela abriu na frente de "${rotulo}" — resolvendo antes de continuar`);
+          const antes = page.url();
+          await tratarBloqueio();
+          if (page.url() !== antes) throw new PaginaMudou(`a página mudou ao resolver a janela (antes de "${rotulo}")`);
+          fim = Date.now() + timeout;
+        }
+      }
     }
     await page.waitForTimeout(500);
   }
@@ -407,29 +423,41 @@ function confereEdicao(agg, ev) {
   return null;
 }
 
+const ESPERA_JANELA = +process.env.TM_ESPERA_JANELA || 10000;   // o painel abre "Meus eventos" sozinho alguns segundos após carregar
 async function abreRelatorioDoEvento(page, ev, { forcarTroca = false } = {}) {
   const nomeRe = new RegExp(esc(ev.tmEvento).replace(/\s+/g, "\\s+"), "i");
-  // logo após o login o painel pode abrir a janela de eventos sozinho: escolhe nela
-  // (se não der para escolher nela, fecha e segue: o título do relatório e a conferência da edição decidem)
-  if (!forcarTroca && (await janelaEventos(page).isVisible().catch(() => false))) {
-    dbg("janela de eventos aberta ao entrar");
+  // janela de eventos aberta pelo painel: escolhe o evento nela; se não der, fecha e segue
+  // (o título do relatório e a conferência da edição decidem se o evento ativo serve)
+  const resolveJanela = async () => {
     try { await selecionaNaJanela(page, ev, nomeRe); }
     catch (e) {
-      log(`  não escolhi na janela que abriu sozinha (${e.message}) — fechando e conferindo o evento ativo`);
+      log(`  não escolhi na janela de eventos (${e.message}) — fechando e conferindo o evento ativo`);
       await janelaEventos(page).locator('.btn-close, [data-bs-dismiss="modal"], [data-dismiss="modal"], button[aria-label*="fechar" i], button[aria-label*="close" i]').first().click({ timeout: 3000 }).catch(() => page.keyboard.press("Escape"));
       await page.waitForTimeout(1000);
     }
-  }
+  };
+  tratarBloqueio = resolveJanela;
+  try {
+    if (!forcarTroca && (await janelaEventos(page).waitFor({ state: "visible", timeout: ESPERA_JANELA }).then(() => true).catch(() => false))) {
+      dbg("janela de eventos abriu sozinha");
+      await resolveJanela();
+    }
+    return await abreRelatorioDoEventoPasso2(page, ev, nomeRe, forcarTroca);
+  } catch (e) { tratarBloqueio = null; throw e; }   // segue ativo durante a exportação; main() limpa depois
+}
+async function abreRelatorioDoEventoPasso2(page, ev, nomeRe, forcarTroca) {
   await abreRelatorio(page);
   let atual = await eventoDoRelatorio(page);
   dbg(`evento ativo no painel: ${atual}`);
   if (!atual || !nomeRe.test(atual) || forcarTroca) {
     log(`  evento ativo no painel: "${atual || "?"}" — trocando para "${ev.tmEvento}" em Meus eventos`);
-    await clicaTexto(page, /meus eventos/i, "Meus eventos");
+    const gancho = tratarBloqueio; tratarBloqueio = null;   // aqui a janela é aberta de propósito
+    if (!(await janelaEventos(page).isVisible().catch(() => false))) await clicaTexto(page, /meus eventos/i, "Meus eventos");
     if (!(await janelaEventos(page).waitFor({ state: "visible", timeout: 15000 }).then(() => true).catch(() => false))) {
       await retrato(page, "após Meus eventos"); throw new Error("A janela Meus eventos não abriu");
     }
     await selecionaNaJanela(page, ev, nomeRe);
+    tratarBloqueio = gancho;
     await abreRelatorio(page);
     atual = await eventoDoRelatorio(page);
     if (!atual || !nomeRe.test(atual)) { await retrato(page, "relatório"); throw new Error(`O relatório aberto é de "${atual || "?"}", não de "${ev.tmEvento}" — nada gravado`); }
@@ -481,13 +509,18 @@ async function main() {
       const ant = (config.resultados || {})[ev.id_event];
       try {
         if (!ev.tmEvento) throw new Error("falta tmEvento (nome do evento no painel)");
-        await abreRelatorioDoEvento(page, ev);
-        let agg = aggregateAnalitico(readXlsx(await exportaAnalitico(page)));
+        // abre o relatório do evento e exporta; se uma janela trocar de página no meio, refaz do início (1 vez)
+        const baixa = async (opc) => {
+          for (let t = 0; ; t++) {
+            try { await abreRelatorioDoEvento(page, ev, opc); return aggregateAnalitico(readXlsx(await exportaAnalitico(page))); }
+            catch (e) { if (!(e instanceof PaginaMudou) || t >= 1) throw e; log(`  ${e.message} — refazendo`); }
+          }
+        };
+        let agg = await baixa();
         let erroEd = confereEdicao(agg, ev);
         if (erroEd) {
           log(`  a planilha parece ser de outra edição (${erroEd}) — escolhendo ${ev.tmData} em Meus eventos`);
-          await abreRelatorioDoEvento(page, ev, { forcarTroca: true });
-          agg = aggregateAnalitico(readXlsx(await exportaAnalitico(page)));
+          agg = await baixa({ forcarTroca: true });
           erroEd = confereEdicao(agg, ev);
           if (erroEd) throw new Error(`planilha não é da edição ${ev.tmData} (${erroEd}) — nada gravado`);
         }
@@ -495,9 +528,11 @@ async function main() {
         if (ant && ant.total > 0 && agg.total < ant.total * 0.9)
           throw new Error(`total caiu de ${ant.total} para ${agg.total} — parece outro evento/edição; nada gravado`);
         agg.atualizadoEm = new Date().toISOString();
+        tratarBloqueio = null;
         mapa[ev.id_event] = agg;
         log(`  -> ${agg.total} vendidos${agg.cortesias ? ` + ${agg.cortesias} cortesias` : ""}, ${Object.keys(agg.porDia).length} dias de venda, ${Object.keys(agg.porTipo).length} tipos de ingresso`);
       } catch (e) {
+        tratarBloqueio = null;
         log(`  FALHOU: ${e.message} — mantém os dados anteriores.`);
         await retrato(page, "na falha");
         falhas.push(`${ev.id_event}: ${e.message}`);
