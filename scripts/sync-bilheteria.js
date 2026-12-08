@@ -360,12 +360,40 @@ async function main() {
   const falhas = [];
   for (const evento of config.eventos) {
     const idEvent = evento.id_event;
+    // Ticket Maker tem a própria sincronização (scripts/sync-ticketmaker.js) — aqui só pula
+    if (evento.fonte === "ticketmaker") continue;
     if (evento.fonte === "bilhetify") {
       // Evento da Bilhetify: não usa a API da Bilheteria Digital
       console.log(`Buscando vendas na Bilhetify: ${idEvent} (${evento.nome || "sem nome"})...`);
       try {
-        const agg = aggregateBilhetify(await fetchBilhetify(evento.url));
+        const _bj = await fetchBilhetify(evento.url);
+        // [diagnóstico de fuso] só registra no log, não altera nenhum número
+        console.log("  [fuso] Bilhetify sale_date cru (3 mais recentes):", JSON.stringify((_bj.sales_by_date || []).map((d) => d.sale_date).sort().slice(-3)));
+        const agg = aggregateBilhetify(_bj);
         agg.atualizadoEm = new Date().toISOString();
+        // Venda por dia de cada setor: a Bilhetify só informa o acumulado por setor. Guardamos uma
+        // foto diária do acumulado (horário de Salvador) e a venda do dia = foto do dia − foto anterior.
+        // Começa a valer a partir do dia em que esta versão passar a rodar.
+        {
+          const antR = config.resultados[idEvent] || {};
+          const hojeBA = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10); // America/Bahia (UTC−3, sem horário de verão)
+          const snaps = Object.assign({}, antR.snapSetor || {});
+          snaps[hojeBA] = {};
+          for (const [k, v] of Object.entries(agg.porSetor)) snaps[hojeBA][k] = { qtd: v.qtd, valor: v.valor };
+          const ks = Object.keys(snaps).sort();
+          while (ks.length > 90) delete snaps[ks.shift()];
+          agg.snapSetor = snaps;
+          const kk = Object.keys(snaps).sort();
+          for (let i = 1; i < kk.length; i++) {
+            const a0 = snaps[kk[i - 1]], b0 = snaps[kk[i]], o = {};
+            for (const s0 of Object.keys(b0)) {
+              const qa = (a0[s0] || {}).qtd || 0, va = (a0[s0] || {}).valor || 0;
+              o[s0] = { qtd: Math.max(0, (b0[s0].qtd || 0) - qa), valor: Math.max(0, Math.round(((b0[s0].valor || 0) - va) * 100) / 100) };
+            }
+            agg.porDiaSetor[kk[i]] = o;
+          }
+          agg.porDiaSetorDesde = kk[0];
+        }
         delete agg.ultimoErro;
         config.resultados[idEvent] = agg;
         console.log(`  -> ${agg.total} ingressos, R$ ${agg.valorTotal}, ${Object.keys(agg.porDia).length} dias, setores: ${Object.keys(agg.porSetor).join(", ")}`);
@@ -391,6 +419,11 @@ async function main() {
       continue;
     }
     logStatusBreakdown(tickets);
+    // [diagnóstico de fuso] só registra no log, não altera nenhum número
+    {
+      const ord = tickets.filter((t) => t && t.order_datetime).map((t) => String(t.order_datetime)).sort();
+      console.log("  [fuso] order_datetime cru (3 mais recentes):", JSON.stringify(ord.slice(-3)), "| dia usado:", JSON.stringify(ord.slice(-3).map((x) => x.slice(0, 10))));
+    }
     const agg = aggregate(tickets, evento.excluirTipos);
     agg.atualizadoEm = new Date().toISOString();
     config.resultados[idEvent] = agg;
@@ -401,6 +434,14 @@ async function main() {
     if (tickets[0]) console.log("  [debug] campos de um ticket:", Object.keys(tickets[0]).join(", "));
   }
 
+  // Não apaga o que a sincronização da Ticket Maker gravou enquanto este script rodava:
+  // relê a linha e mantém os resultados dos eventos Ticket Maker como estão no banco agora.
+  try {
+    const fresh = await getConfig();
+    for (const ev of config.eventos) {
+      if (ev && ev.fonte === "ticketmaker" && fresh.resultados && fresh.resultados[ev.id_event]) config.resultados[ev.id_event] = fresh.resultados[ev.id_event];
+    }
+  } catch (e) { console.warn("  aviso: não consegui reler a config antes de gravar (" + e.message + ")"); }
   await saveConfig(config);
   console.log("Sincronização concluída.");
   if (falhas.length) {
