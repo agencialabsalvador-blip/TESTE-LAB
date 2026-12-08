@@ -166,6 +166,22 @@ async function textos(page) {
 // se uma janela (ex.: "Meus eventos", que o painel abre sozinho alguns segundos depois de carregar) ficar na
 // frente do que o robô quer clicar, esta função é chamada para resolvê-la antes de tentar de novo
 let tratarBloqueio = null;
+// tour de boas-vindas / avisos do painel (botões "Pular", "Próximo", "Fechar"...): fecha sem mexer em nada
+async function fechaSobreposicoes(page) {
+  let fechou = false;
+  for (let k = 0; k < 4; k++) {
+    const b = page.getByRole("button", { name: /^\s*(pular( tour)?|skip|fechar( tour)?|n[aã]o mostrar|entendi|ok, entendi|concluir|finalizar)\s*$/i })
+      .or(page.locator('.shepherd-cancel-icon, .introjs-skipbutton, .driver-popover-close-btn, .tour-close, [data-role="end"]')).first();
+    if (!(await b.isVisible().catch(() => false))) break;
+    const t = limpa(await b.innerText().catch(() => ""), 30);
+    await b.click({ timeout: 3000 }).catch(() => b.evaluate((x) => x.click()).catch(() => {}));
+    log(`  fechou aviso/tour do painel${t ? ` ("${t}")` : ""}`);
+    fechou = true;
+    await page.waitForTimeout(800);
+  }
+  if (!fechou && !(await janelaEventos(page).isVisible().catch(() => false))) await page.keyboard.press("Escape").catch(() => {});
+  return fechou;
+}
 class PaginaMudou extends Error {}
 async function clicaTexto(page, re, rotulo, { timeout = 15000, opcional = false } = {}) {
   const alvos = [page.getByRole("button", { name: re }), page.getByRole("link", { name: re }), page.getByRole("menuitem", { name: re }), page.getByText(re)];
@@ -177,12 +193,22 @@ async function clicaTexto(page, re, rotulo, { timeout = 15000, opcional = false 
         const el = loc.nth(i); if (!(await el.isVisible().catch(() => false))) continue;
         try { await el.click({ timeout: 8000 }); dbg(`clicou: ${rotulo}`); return true; }
         catch (e) {
-          if (!/intercepts pointer events/i.test(e.message) || !tratarBloqueio || bloqueios >= 2) throw e;
+          if (!/intercepts pointer events/i.test(e.message)) throw e;
           bloqueios++;
-          log(`  uma janela abriu na frente de "${rotulo}" — resolvendo antes de continuar`);
+          const quem = (String(e.message).match(/(<[^>]{0,160}>)[^\n]*intercepts pointer events/) || [])[1] || "?";
+          log(`  algo está na frente de "${rotulo}": ${quem}`);
           const antes = page.url();
-          await tratarBloqueio();
+          // 1) tour/aviso do painel ("Pular", "Próximo"...): fecha
+          await fechaSobreposicoes(page);
+          // 2) janela Meus eventos: escolhe o evento nela
+          if (tratarBloqueio && (await janelaEventos(page).isVisible().catch(() => false))) await tratarBloqueio();
           if (page.url() !== antes) throw new PaginaMudou(`a página mudou ao resolver a janela (antes de "${rotulo}")`);
+          // 3) se ainda assim estiver coberto, clica direto no elemento (sem passar pela camada da frente)
+          if (bloqueios >= 2) {
+            await el.evaluate((x) => x.click());
+            log(`  clicou direto em "${rotulo}"`);
+            return true;
+          }
           fim = Date.now() + timeout;
         }
       }
@@ -285,6 +311,20 @@ async function eventoDoRelatorio(page) {
 }
 
 async function abreRelatorio(page) {
+  await fechaSobreposicoes(page);
+  // se o link do relatório já está na página (menu), vai direto pelo endereço dele — não depende de cliques no menu
+  const href = await page.evaluate(() => {
+    const a = [...document.querySelectorAll("a[href]")].find((x) => /^\W*anal[ií]tico de vendas\W*$/i.test((x.textContent || "").replace(/\s+/g, " ").trim()));
+    const h = a && a.getAttribute("href");
+    return h && !/^(#|javascript:)/i.test(h) ? new URL(h, location.href).href : null;
+  }).catch(() => null);
+  if (href) {
+    await page.goto(href, { waitUntil: "domcontentloaded", timeout: 60000 });
+    await page.waitForLoadState("networkidle", { timeout: 30000 }).catch(() => {});
+    await page.waitForTimeout(1500);
+    dbg(`relatório aberto pelo endereço: ${new URL(page.url()).pathname}`);
+    return;
+  }
   await clicaTexto(page, rotulo("relat[oó]rios"), "Relatórios");
   await page.waitForTimeout(800);
   await clicaTexto(page, rotulo("anal[ií]tico de vendas"), "Analítico de Vendas");
