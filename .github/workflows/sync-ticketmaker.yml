@@ -1,0 +1,46 @@
+name: Sync Ticket Maker
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *" # a cada 15 minutos
+  workflow_dispatch:
+    inputs:
+      codigo:
+        description: "Código de verificação da Ticket Maker (só quando o app/log pedir)"
+        type: string
+        default: ""
+      diagnostico:
+        description: "Modo diagnóstico: mostra cada passo no log (sem login/senha)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-ticketmaker
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Cache do navegador
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-1.49.1-chromium
+      - name: Instala o navegador (Playwright)
+        run: |
+          npm install --no-save --no-package-lock playwright@1.49.1
+          npx playwright install --with-deps chromium
+      - run: node scripts/sync-ticketmaker.js
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          TM_LOGIN: ${{ secrets.TM_LOGIN }}
+          TM_SENHA: ${{ secrets.TM_SENHA }}
+          TM_CODIGO: ${{ inputs.codigo }}
+          DEBUG_TM: ${{ inputs.diagnostico }}
