@@ -585,6 +585,17 @@ function dataEvento(tmData) {
   const ano = +hoje.slice(0, 4), lim = new Date(Date.parse(hoje) - 30 * 864e5).toISOString().slice(0, 10);
   return mk(ano) >= lim ? mk(ano) : mk(ano + 1);
 }
+// data do evento com o ano certo: tmData com ano ("12/12/2026") vale direto; sem ano, usa o ano das vendas já
+// gravadas (o evento acontece no dia da última venda ou depois); sem vendas, a ocorrência mais próxima
+function dataEventoFixa(ev, ant) {
+  const m = String((ev && ev.tmData) || "").match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?/); if (!m) return null;
+  const mk = (a) => `${a}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  if (m[3]) return mk(m[3].length === 2 ? "20" + m[3] : m[3]);
+  const dias = Object.keys((ant && ant.porDia) || {}).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+  const ult = dias[dias.length - 1];
+  if (ult) { let a = +ult.slice(0, 4); if (mk(a) < ult) a++; return mk(a); }
+  return dataEvento(ev.tmData);
+}
 const somaDias = (iso, n) => new Date(Date.parse(iso) + n * 864e5).toISOString().slice(0, 10);
 // a planilha é da edição certa? (o título do relatório não traz a data): vendas não podem passar do dia do
 // evento, e a última venda tem que ser recente (edições antigas param de vender meses antes)
@@ -659,8 +670,15 @@ async function exportaAnalitico(page) {
 async function main() {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) throw new Error("Faltam SUPABASE_URL/SUPABASE_SERVICE_KEY");
   const config = await getConfig();
-  const eventos = (config.eventos || []).filter((e) => e && e.fonte === "ticketmaker");
-  if (!eventos.length) { log("Nenhum evento Ticket Maker em lab_state.id=3.data.eventos. Nada a fazer."); return; }
+  const todos = (config.eventos || []).filter((e) => e && e.fonte === "ticketmaker");
+  // evento que já aconteceu (passou 1 dia da data) não é mais sincronizado: os números finais ficam como estão
+  const hojeBA = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10);
+  const eventos = todos.filter((ev) => {
+    const D = dataEventoFixa(ev, (config.resultados || {})[ev.id_event]);
+    if (D && hojeBA > somaDias(D, 1)) { log(`Evento ${ev.id_event}: já aconteceu (${D}) — sincronização encerrada, números finais mantidos.`); return false; }
+    return true;
+  });
+  if (!eventos.length) { log("Nenhum evento Ticket Maker em andamento. Nada a fazer."); return; }
   if (!TM_LOGIN || !TM_SENHA) throw new Error("Faltam os secrets TM_LOGIN e TM_SENHA no GitHub");
   const sessao = await lerSessao();
   const { chromium } = require("playwright");
@@ -729,4 +747,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch((e) => { console.error("Erro fatal:", e.message); process.exit(1); });
-module.exports = { readXlsx, aggregateAnalitico, analisaPlanilha, numBR, isoData };
+module.exports = { readXlsx, aggregateAnalitico, analisaPlanilha, dataEventoFixa, numBR, isoData };
