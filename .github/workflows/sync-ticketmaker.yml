@@ -33,9 +33,13 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-1.49.1-chromium
       - name: Instala o navegador (Playwright)
+        # até 3 tentativas: falha momentânea ao baixar pacotes não derruba a rodada
         run: |
-          npm install --no-save --no-package-lock playwright@1.49.1 web-push@3.6.7
-          npx playwright install --with-deps chromium
+          for i in 1 2 3; do
+            npm install --no-save --no-package-lock playwright@1.49.1 web-push@3.6.7 && npx playwright install --with-deps chromium && exit 0
+            echo "instalação falhou (tentativa $i) — tentando de novo em 15 s"; sleep 15
+          done
+          exit 1
       - run: node scripts/sync-ticketmaker.js
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
